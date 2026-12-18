@@ -145,3 +145,37 @@ test('the prepare step reports the same five keys whether it publishes or not', 
   const skipping = await keys(cwd, '--prepare-publish', '--registry', registry.base)
   assert.deepEqual(skipping, ['exists', 'publish', 'skip', 'tag', 'version'])
 })
+
+test('a value carrying a newline is refused rather than written as a second key', async () => {
+  // The output file is name=value lines and GITHUB_OUTPUT parses it the same way, so a
+  // value with a newline in it writes a key nobody asked for. The refusal is in the
+  // output writer, where every mode reaches it, and it happens before the write.
+  const cwd = repo({ commits: ['feat: initial', 'feat: one'] })
+  const out = join(mkdtempSync(join(tmpdir(), 'out-')), 'output')
+  writeFileSync(out, 'keep=1\n')
+
+  await assert.rejects(
+    execFileAsync(
+      'node',
+      [
+        CLI,
+        '--repo-dir',
+        cwd,
+        '--dry-run',
+        '--level',
+        'patch',
+        '--tag-prefix',
+        'v\nreleased=true',
+        '--output',
+        out
+      ],
+      { encoding: 'utf8', env: { ...process.env, ...envelope } }
+    ),
+    (error) => {
+      assert.equal(error.code, 2)
+      assert.match(String(error.stderr), /contains a newline/)
+      return true
+    }
+  )
+  assert.equal(readFileSync(out, 'utf8'), 'keep=1\n', 'the refusal leaves the file as it found it')
+})

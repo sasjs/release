@@ -86,6 +86,11 @@ const HELP = `sasjs-release - releases from conventional commits
   --coverage-markdown <p>
                          write the comparison as a pull request comment here
   --coverage-note <text> say where the baseline came from, in that comment
+  --coverage-locate      find the baseline run published for a base commit and
+                         report run-id, source and missing for a workflow to read
+  --coverage-base-sha <sha>
+                         the base commit to locate a baseline for (with
+                         --coverage-locate)
   --assert-no-dependencies
                          fail unless the installed @sasjs/release ships no
                          dependencies of its own
@@ -94,7 +99,7 @@ const HELP = `sasjs-release - releases from conventional commits
   --prerelease <id>      cut <version>-<id>.1 (or continue the last one)
   --dry-run              say what it would do; write nothing, send nothing
   --notes-file <path>    write the release notes here
-  --output <path>        append key=value lines: released, version, tag, level
+  --output <path>        append the key=value lines this run reports
   --tag                  create the annotated tag (reused if it is already here)
   --push-tag             push the tag to origin
   --host <h>             none|github|gitea|gitlab (default: none)
@@ -123,6 +128,7 @@ const known = new Set([
   'branch', 'config', 'draft', 'dry-run', 'help', 'host',
   'coverage-ratchet', 'coverage-head', 'coverage-base', 'coverage-tolerance',
   'coverage-markdown', 'coverage-missing-baseline', 'coverage-note',
+  'coverage-locate', 'coverage-base-sha',
   'discover-publish', 'level', 'notes-file', 'output', 'paths', 'prepare-publish', 'prerelease',
   'keep-draft', 'no-assets', 'push-tag', 'show-context', 'registry', 'release', 'repo', 'repo-dir', 'republish', 'sha',
   'no-registry-lookup',
@@ -2295,6 +2301,172 @@ function coverageRatchet() {
 }
 
 /**
+ * The other half of the coverage gate: which baseline belongs to this pull request.
+ *
+ * The comparison is offline - it reads two files - so locating what to compare
+ * against is the part that needs the API, and every consumer workflow answering it
+ * for itself is where the copies came from. The copies shared three defects:
+ *
+ * - they walked the whole retention window in run order, so a `workflow_dispatch`
+ *   of an old commit was a candidate ahead of a nearer ancestor of the base commit;
+ * - they probed the workflow file at the base commit only after walking every run
+ *   and comparing every candidate, so a base commit that predates the gate paid the
+ *   full cost for an answer one request gives;
+ * - they reported their `source` string for the ratchet step to interpolate into a
+ *   `run:` body, where a quote or `$( )` in it is shell.
+ *
+ * The lookup is here once:
+ *
+ * 1. the workflow file at the base commit decides whether a comparison is possible
+ *    at all - absent, the answer is `missing=skip` before a run is listed;
+ * 2. a successful run for the base commit itself is the baseline;
+ * 3. otherwise the nearest ancestor in the base commit's own history that has one -
+ *    the commit graph, nearest first, and bounded, because a history without a
+ *    baseline must cost a bounded number of requests;
+ * 4. otherwise `missing=fail`, so the ratchet step refuses rather than passing.
+ *
+ * The answer is `run-id`, `source` and `missing` as key=value lines, written to a
+ * caller's `--output` (GITHUB_OUTPUT) - and the caller passes them on through
+ * `env:`, never interpolated into a `run:` body.
+ */
+const COVERAGE_BASELINE_WORKFLOW = 'coverage-baseline.yml'
+const COVERAGE_BASELINE_FILE = `.github/workflows/${COVERAGE_BASELINE_WORKFLOW}`
+const COVERAGE_ANCESTOR_LIMIT = 25
+
+const commitSha = (value) => typeof value === 'string' && /^[0-9a-f]{40,64}$/i.test(value)
+
+async function coverageLocate() {
+  const context = detectContext()
+  const host = arg('host', context.host === 'none' ? 'github' : context.host)
+  if (host !== 'github') fail('--coverage-locate supports github only')
+
+  const api = arg('api-url', context.api || HOSTS.github.api).replace(/\/+$/, '')
+  let endpoint
+  try {
+    endpoint = new URL(api)
+  } catch {
+    fail(`--api-url ${api} is not a URL`)
+  }
+  const loopback = endpoint.hostname === '127.0.0.1' || endpoint.hostname === '[::1]'
+  if (endpoint.protocol !== 'https:' && !(endpoint.protocol === 'http:' && loopback))
+    fail('--coverage-locate: --api-url must be https, or http on loopback')
+
+  const repo = arg('repo') || detectRepo()
+  if (
+    !/^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\/[A-Za-z0-9_.-]+$/.test(repo) ||
+    repo.endsWith('/.') ||
+    repo.endsWith('/..')
+  )
+    fail('--coverage-locate needs --repo owner/name')
+
+  const base = arg('coverage-base-sha').toLowerCase()
+  if (!commitSha(base))
+    fail(`--coverage-base-sha must be a commit sha, not '${arg('coverage-base-sha')}'`)
+
+  const tokenEnv = arg('token-env', HOSTS.github.token)
+  const token = tokenFor('github', tokenEnv)
+  if (!token) fail(`no token: set ${tokenEnv}`)
+
+  const headers = authHeaders('github', token)
+  const repoApi = `${api}/repos/${repo}`
+
+  console.log('Coverage baseline')
+
+  // Asked before anything is listed: a base commit whose tree has no workflow file
+  // predates the gate, so there is nothing to compare against and no run to find.
+  let gatePresent = true
+  try {
+    await strictRequest(`${repoApi}/contents/${COVERAGE_BASELINE_FILE}?ref=${base}`, { headers })
+  } catch (error) {
+    if (error.status === 404) gatePresent = false
+    else throw error
+  }
+
+  if (!gatePresent) {
+    console.log(
+      `::warning::The base commit ${base} predates the ${COVERAGE_BASELINE_WORKFLOW} workflow, so this pull request has nothing to compare against.`
+    )
+    output({ 'run-id': '', source: '', missing: 'skip' })
+    return
+  }
+
+  /** The newest successful baseline run for a commit, or '' when there is none. */
+  const runFor = async (sha) => {
+    let listing
+    try {
+      listing = await strictRequest(
+        `${repoApi}/actions/workflows/${COVERAGE_BASELINE_WORKFLOW}/runs?head_sha=${sha}&per_page=50`,
+        { headers }
+      )
+    } catch (error) {
+      // the workflow file can be on the base branch without the workflow existing on
+      // the default branch, which is what this endpoint knows about - no runs is the
+      // answer for a workflow it cannot list
+      if (error.status === 404) return ''
+      throw error
+    }
+
+    if (!Array.isArray(listing?.workflow_runs))
+      fail('--coverage-locate: the workflow runs listing is not the shape GitHub documents')
+
+    const run = listing.workflow_runs.find((entry) => entry.conclusion === 'success')
+    if (!run) return ''
+    if (!/^\d+$/.test(String(run.id)))
+      fail('--coverage-locate: the successful workflow run carries no numeric id')
+    return String(run.id)
+  }
+
+  const exact = await runFor(base)
+  if (exact) {
+    output({
+      'run-id': exact,
+      source: `the baseline published for the base commit ${base}`,
+      missing: 'fail'
+    })
+    return
+  }
+
+  // Walk the base commit's own history, nearest first: the commit graph cannot be
+  // reordered by when a run was listed, which is how a dispatch of an old commit
+  // came to outrank a nearer ancestor. One page, bounded - the retention window is
+  // not the search space.
+  const listing = await strictRequest(
+    `${repoApi}/commits?sha=${base}&per_page=${COVERAGE_ANCESTOR_LIMIT + 1}`,
+    { headers }
+  )
+  if (!Array.isArray(listing))
+    fail('--coverage-locate: the commit listing is not the shape GitHub documents')
+
+  const ancestors = []
+  for (const entry of listing) {
+    if (!commitSha(entry?.sha))
+      fail('--coverage-locate: the commit listing carries something that is not a commit sha')
+    const sha = entry.sha.toLowerCase()
+    if (sha !== base && !ancestors.includes(sha)) ancestors.push(sha)
+  }
+
+  for (const sha of ancestors.slice(0, COVERAGE_ANCESTOR_LIMIT)) {
+    const run = await runFor(sha)
+    if (!run) continue
+
+    console.log(
+      `::warning::No baseline was published for the base commit ${base}. Comparing against ${sha}, the nearest ancestor of the base commit that has one.`
+    )
+    output({
+      'run-id': run,
+      source: `the baseline published for ${sha}, the nearest ancestor of the base commit ${base} that has one`,
+      missing: 'fail'
+    })
+    return
+  }
+
+  console.log(
+    `::warning::No baseline was published for the base commit ${base} or any of the ${ancestors.length} ancestors before it, so the comparison cannot run.`
+  )
+  output({ 'run-id': '', source: '', missing: 'fail' })
+}
+
+/**
  * This package's own auditability.
  *
  * The release job runs with `contents: write`, so the tree that carries this tool
@@ -2366,6 +2538,7 @@ async function main() {
       'assert-no-dependencies',
       'audit',
       'coverage-ratchet',
+      'coverage-locate',
       'prepare-publish',
       'discover-publish',
       'attach',
@@ -2387,6 +2560,14 @@ async function main() {
   if (!flag('coverage-ratchet') && coverageOnly.some(flag))
     fail(`--${coverageOnly.find(flag)} needs --coverage-ratchet`)
 
+  // The locator's own option, and the base commit it cannot look up without: a
+  // lookup against whatever sha happened to be around would report a baseline for a
+  // tree this pull request is not diffed against.
+  if (!flag('coverage-locate') && flag('coverage-base-sha'))
+    fail('--coverage-base-sha needs --coverage-locate')
+  if (flag('coverage-locate') && !arg('coverage-base-sha'))
+    fail('--coverage-locate needs --coverage-base-sha <sha>')
+
   if (flag('assert-no-dependencies')) {
     assertNoDependencies(arg('repo-dir', process.cwd()))
     if (!otherMode('assert-no-dependencies')) return
@@ -2402,6 +2583,13 @@ async function main() {
   if (flag('coverage-ratchet')) {
     coverageRatchet()
     if (!otherMode('coverage-ratchet')) return
+  }
+
+  // After the ratchet, so a caller that asks for both has an answer for the
+  // comparison as well as the baseline it would read.
+  if (flag('coverage-locate')) {
+    await coverageLocate()
+    if (!otherMode('coverage-locate')) return
   }
 
   if (flag('discover-publish') || flag('prepare-publish')) {
@@ -2671,7 +2859,18 @@ function writeNamed(option, path, body, { append = false } = {}) {
  * artifact, or nothing at all).
  */
 function output(values) {
-  const lines = Object.entries(values).map(([key, value]) => `${key}=${value}`)
+  // A name=value line is the whole format: a value carrying a newline would write a
+  // second line, which every reader - GITHUB_OUTPUT included - parses as another
+  // output. Input data reaches these values, so the refusal is here rather than in
+  // each caller's shape.
+  const lines = Object.entries(values).map(([key, value]) => {
+    const text = String(value)
+    if (/[\r\n]/.test(text))
+      fail(
+        `--output: the value for ${key} contains a newline, which would write a second key into the output file`
+      )
+    return `${key}=${text}`
+  })
   for (const line of lines) console.log(line)
   const path = arg('output')
   if (path) writeNamed('output', path, `${lines.join('\n')}\n`, { append: true })
