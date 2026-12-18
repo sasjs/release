@@ -64,12 +64,12 @@ Two things it does that the toolchain cannot:
 | `--assert-no-dependencies` | fail unless the installed `@sasjs/release` ships no dependencies |
 | `--coverage-ratchet` | fail when a coverage metric falls below the summary published for the base branch |
 | `--coverage-head <path>` | the summary this run produced (default `coverage/coverage-summary.json`) |
-| `--coverage-base <path>` | the summary published for the base commit (default `coverage-base/coverage-summary.json`) |
+| `--coverage-base <path>` | the summary published for the base commit; on Gitea the locator writes the summary it found here (default `coverage-base/coverage-summary.json`) |
 | `--coverage-tolerance <n>` | percentage points that may be lost unremarked (default `0.05`) |
 | `--coverage-missing-baseline <f>` | `fail` (default) or `skip` when the base summary is absent |
 | `--coverage-markdown <path>` | write the comparison as a pull request comment here |
 | `--coverage-note <text>` | say where the baseline came from, in that comment |
-| `--coverage-locate` | find the baseline run published for a base commit and report `run-id`, `source` and `missing` - see "Finding the baseline" |
+| `--coverage-locate` | find the baseline published for a base commit - a GitHub Actions run, or on Gitea the `coverage-baselines/<sha>.json` summary, which it writes to `--coverage-base` - and report `run-id`, `source` and `missing`; see "Finding the baseline" |
 | `--coverage-base-sha <sha>` | the base commit to locate a baseline for, with `--coverage-locate` |
 | `--no-assets` | cut the release with no files attached; the artefacts are built from the tag and attached later |
 | `--keep-draft` | leaving the release a draft after attaching, rather than publishing it |
@@ -250,6 +250,40 @@ What the locator looks for, in order:
 4. **Nothing.** `missing=fail`, and the ratchet step refuses rather than passing; the download step is skipped because there is no `run-id` to download.
 
 The locator queries `coverage-baseline.yml`, so the calling repository's workflow file needs that name - the reusable workflow in this repository is named the same for the same reason. It takes `--repo` (default `GITHUB_REPOSITORY`), `GH_TOKEN` or `GITHUB_TOKEN`, and `--api-url` (default GitHub's API; http is accepted on loopback so the tests can answer).
+
+### Gitea
+
+On Gitea the baseline is not a workflow artifact. Gitea's Actions artifact API lists only finalized v4 artifacts, which its runner cannot upload (`@actions/artifact` v2+ reports `GHESNotSupportedError`), so the Gitea convention is a file per commit instead: `coverage-baselines/<commit sha>.json` on a `coverage-baselines` branch, written by the baseline workflow and read back through the contents API. `--coverage-locate` consumes that convention:
+
+- **Host and workflow file follow the host.** `GITHUB_SERVER_URL` that is not github.com (what Gitea Actions sets) selects Gitea, or pass `--host gitea --api-url https://host/api/v1` outside Actions. The workflow probe is `.gitea/workflows/coverage-baseline.yml` at the base commit; the token is `GITEA_TOKEN`, falling back to `GITHUB_TOKEN`.
+- **The same order and bounds as GitHub**: workflow file at the base commit (`missing=skip` when absent), then the base commit's own file, then the nearest ancestor in the base commit's history that has one - one bounded page of commits.
+- **The summary is written to `--coverage-base`** (default `coverage-base/coverage-summary.json`) during the lookup, because there is no artifact for the caller to download; any summary left there by an earlier run is removed first, so a lookup that finds none leaves nothing stale to compare against. `run-id` is empty on Gitea, so a caller's download step is skipped by its `run-id != ''` condition and the ratchet reads the file the locator wrote.
+
+```yaml
+- name: Find the coverage baseline
+  id: coverage-baseline
+  env:
+    GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
+    BASE_SHA: ${{ github.event.pull_request.base.sha }}
+  run: >-
+    npm run release -- --coverage-locate
+    --coverage-base-sha "$BASE_SHA"
+    --output "$GITHUB_OUTPUT"
+
+- name: Ratchet the coverage
+  id: ratchet
+  continue-on-error: true
+  env:
+    COVERAGE_NOTE: ${{ steps.coverage-baseline.outputs.source }}
+    COVERAGE_MISSING: ${{ steps.coverage-baseline.outputs.missing }}
+  run: >-
+    npm run release -- --coverage-ratchet
+    --coverage-markdown coverage-ratchet.md
+    --coverage-missing-baseline "$COVERAGE_MISSING"
+    --coverage-note "Compared against $COVERAGE_NOTE."
+```
+
+There is no download step on Gitea, and no `gh` in the job: the locator is the whole fetch. The baseline file has to be a jest json-summary report (a `total` entry with the four metrics); a malformed file is a usage error naming the commit rather than a coverage verdict, and the summary is written to disk without touching the step outputs, so its contents cannot reach the shell.
 
 ### Publishing the baseline
 
