@@ -69,6 +69,8 @@ Two things it does that the toolchain cannot:
 | `--coverage-missing-baseline <f>` | `fail` (default) or `skip` when the base summary is absent |
 | `--coverage-markdown <path>` | write the comparison as a pull request comment here |
 | `--coverage-note <text>` | say where the baseline came from, in that comment |
+| `--coverage-locate` | find the baseline run published for a base commit and report `run-id`, `source` and `missing` - see "Finding the baseline" |
+| `--coverage-base-sha <sha>` | the base commit to locate a baseline for, with `--coverage-locate` |
 | `--no-assets` | cut the release with no files attached; the artefacts are built from the tag and attached later |
 | `--keep-draft` | leaving the release a draft after attaching, rather than publishing it |
 | `--attach <tag>` | upload the configured assets to a release that already exists, and cut nothing |
@@ -202,6 +204,52 @@ What it enforces:
 - **The comment is the same calculation as the verdict.** `--coverage-markdown` writes the table a reviewer reads, carrying the `<!-- coverage-ratchet -->` marker so a re-run updates the existing comment rather than posting a second one. `--coverage-note` says where the baseline came from, when it is not the base commit itself. A directory the path names is created, and a path that cannot be written is a usage error (exit `2`) rather than a raw `ENOENT` at the exit code a regression returns.
 
 The result is printed as `key=value` lines like every other mode: `coverage` is `ok`, `regressed`, `skipped` or `missing`, with `regressions` and `tolerance` beside it.
+
+### Finding the baseline
+
+The comparison reads two files, so which run to compare against is a separate question - and one every calling workflow used to answer for itself. `--coverage-locate` answers it once and reports three keys: `run-id`, `source` (where that baseline came from, for `--coverage-note`) and `missing` (`fail`, or `skip` when the base commit predates the gate).
+
+```yaml
+- name: Find the coverage baseline
+  id: coverage-baseline
+  env:
+    GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    BASE_SHA: ${{ github.event.pull_request.base.sha }}
+  run: >-
+    npm run release -- --coverage-locate
+    --coverage-base-sha "$BASE_SHA"
+    --output "$GITHUB_OUTPUT"
+
+- name: Download the coverage baseline
+  if: steps.coverage-baseline.outputs.run-id != ''
+  env:
+    GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    RUN_ID: ${{ steps.coverage-baseline.outputs.run-id }}
+  run: gh run download "$RUN_ID" --name coverage-summary --dir coverage-base
+
+- name: Ratchet the coverage
+  id: ratchet
+  continue-on-error: true
+  env:
+    COVERAGE_NOTE: ${{ steps.coverage-baseline.outputs.source }}
+    COVERAGE_MISSING: ${{ steps.coverage-baseline.outputs.missing }}
+  run: >-
+    npm run release -- --coverage-ratchet
+    --coverage-markdown coverage-comment.md
+    --coverage-missing-baseline "$COVERAGE_MISSING"
+    --coverage-note "Compared against $COVERAGE_NOTE."
+```
+
+**Pass every output through `env:`; never write `${{ steps...outputs.x }}` into the `run:` body.** A `run:` body is a shell script, so a value interpolated there is code: a quote in it breaks the quoting of the argument around it and `$( )` or a backtick in it executes. That matters most for `source`, which is the one value that names a commit rather than being a number or one of two words - and it is why the locator refuses to emit anything it cannot vouch for (a sha from the API that is not a sha is a usage error, and `--output` writes no value carrying a newline, since a newline would write a second key into `$GITHUB_OUTPUT`).
+
+What the locator looks for, in order:
+
+1. **The workflow file at the base commit.** Absent, the base commit predates the gate, there is nothing to compare against and the answer is `missing=skip` - decided before any run is listed, so a pull request opened against a pre-gate commit costs one request rather than a walk of the retention window.
+2. **A successful run for the base commit itself.** `run-id` names it, and `source` says it is the baseline published for the base commit.
+3. **The nearest ancestor of the base commit that has one.** The walk is over the base commit's own history, nearest first, one bounded page of commits - not over the run listing. Selecting by run recency is how a `workflow_dispatch` of an old commit came to be compared against ahead of a nearer ancestor: the run list is ordered by when a run happened, and re-running the workflow on an old commit moves it to the top. The run listing also has to be walked to be filtered, which is the whole retention window for an answer that the commit graph gives in a couple of requests.
+4. **Nothing.** `missing=fail`, and the ratchet step refuses rather than passing; the download step is skipped because there is no `run-id` to download.
+
+The locator queries `coverage-baseline.yml`, so the calling repository's workflow file needs that name - the reusable workflow in this repository is named the same for the same reason. It takes `--repo` (default `GITHUB_REPOSITORY`), `GH_TOKEN` or `GITHUB_TOKEN`, and `--api-url` (default GitHub's API; http is accepted on loopback so the tests can answer).
 
 ### Publishing the baseline
 

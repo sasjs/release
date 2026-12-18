@@ -306,6 +306,26 @@ const mutations = [
     name: 'a missing coverage baseline is a pass',
     find: `    gateFailure('no coverage baseline for the base commit, so coverage could not be compared')`,
     replace: `    return`
+  },
+  {
+    name: 'a base commit that predates the workflow is walked anyway',
+    find: `    if (error.status === 404) gatePresent = false`,
+    replace: `    if (error.status === 404) gatePresent = true`
+  },
+  {
+    name: 'the coverage baseline is looked for from the oldest ancestor',
+    find: `  for (const sha of ancestors.slice(0, COVERAGE_ANCESTOR_LIMIT)) {`,
+    replace: `  for (const sha of ancestors.slice(0, COVERAGE_ANCESTOR_LIMIT).reverse()) {`
+  },
+  {
+    name: 'a value with a newline is written into the output file',
+    find: `    if (/[\\r\\n]/.test(text))`,
+    replace: `    if (false)`
+  },
+  {
+    name: 'the commit listing is trusted to carry commit shas',
+    find: `    if (!commitSha(entry?.sha))`,
+    replace: `    if (false)`
   }
 ]
 
