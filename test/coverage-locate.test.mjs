@@ -91,6 +91,8 @@ async function locate(host, { base = SHA.base, repo = 'sasjs/app', apiUrl, argv 
   const args = [
     CLI,
     '--coverage-locate',
+    '--repo-dir',
+    cwd,
     ...(api ? ['--api-url', api] : []),
     '--repo',
     repo,
@@ -277,6 +279,19 @@ test('the locator needs its base commit, and the base commit needs the locator',
       return true
     }
   )
+
+  // the base summary path is named by either half of the gate and by nothing else
+  await assert.rejects(
+    execFileAsync('node', [CLI, '--repo-dir', cwd, '--coverage-base', 'coverage-base/x.json'], {
+      encoding: 'utf8',
+      env: { ...process.env, ...Object.fromEntries(CI_VARS.map((name) => [name, ''])) }
+    }),
+    (error) => {
+      assert.equal(error.code, 2)
+      assert.match(String(error.stderr), /--coverage-base needs --coverage-ratchet or --coverage-locate/)
+      return true
+    }
+  )
 })
 
 test('a commit listing that carries something other than a sha is refused, not written out', async (t) => {
@@ -368,7 +383,7 @@ test('input that cannot be asked about is refused before the first request', asy
 
   const noHost = await locate(host, { argv: ['--host', 'gitlab'] })
   assert.equal(noHost.code, 2)
-  assert.match(noHost.out, /--coverage-locate supports github only/)
+  assert.match(noHost.out, /--coverage-locate supports github and gitea only/)
 
   const badRepo = await locate(host, { repo: 'not-a-repo' })
   assert.equal(badRepo.code, 2)
@@ -413,4 +428,227 @@ test('a contents probe that fails for another reason is the error it is', async 
   assert.equal(result.code, 2)
   assert.match(result.out, /answered 500/)
   assert.deepEqual(result.keys, {}, 'a failed probe is not a skip')
+})
+
+
+// --- Gitea -----------------------------------------------------------------
+//
+// On Gitea there is no artifact to download: Gitea's Actions artifact API lists
+// only finalized v4 artifacts and the runner cannot upload them, so the baseline
+// is a file on a branch - coverage-baselines/<sha>.json on coverage-baselines -
+// and the locator writes the summary it found to --coverage-base itself.
+
+const GITEA = '/api/v1'
+const GITEA_WORKFLOW = '.gitea/workflows/coverage-baseline.yml'
+const GITEA_BASELINE = `${GITEA}/repos/sasjs/app/contents/coverage-baselines/`
+
+/** A contents API entry holding the given text, the way Gitea answers. */
+const contents = (text) => ({ json: { encoding: 'base64', content: Buffer.from(text).toString('base64') } })
+const summary = (pct) =>
+  JSON.stringify(
+    {
+      total: {
+        statements: { pct },
+        branches: { pct },
+        functions: { pct },
+        lines: { pct }
+      }
+    },
+    null,
+    2
+  )
+
+const gitea = (host, options = {}) =>
+  locate(host, {
+    ...options,
+    apiUrl: `${host.base}${GITEA}`,
+    env: { GITEA_TOKEN: 'token-123', ...(options.env || {}) },
+    argv: ['--host', 'gitea', ...(options.argv || [])]
+  })
+
+test('gitea: the baseline file for the base commit is written to --coverage-base', async (t) => {
+  const body = summary(91.5)
+  const host = await stub((request) => {
+    if (request.url === `${GITEA}/repos/sasjs/app/contents/${GITEA_WORKFLOW}?ref=${SHA.base}`)
+      return { json: { path: GITEA_WORKFLOW } }
+    if (request.url.startsWith(`${GITEA_BASELINE}${SHA.base}.json?ref=coverage-baselines`))
+      return contents(body)
+    return null
+  })
+  t.after(() => host.stop())
+
+  const result = await gitea(host)
+
+  assert.equal(result.code, 0, result.out)
+  assert.deepEqual(result.keys, {
+    'run-id': '',
+    source: `the baseline published for the base commit ${SHA.base}`,
+    missing: 'fail'
+  })
+  assert.equal(
+    readFileSync(join(result.cwd, 'coverage-base', 'coverage-summary.json'), 'utf8'),
+    `${body}\n`
+  )
+  assert.ok(!host.seen.some((r) => r.url.includes('/commits')), 'a base with a baseline needs no ancestor')
+  assert.equal(host.seen[0].auth, 'token token-123')
+  assert.match(host.seen[0].url, new RegExp(`${GITEA_WORKFLOW}\\?ref=${SHA.base}$`))
+})
+
+test('gitea: a base commit that predates the workflow skips with one request and clears a stale summary', async (t) => {
+  const host = await stub(() => ({ status: 404, json: { message: 'Not Found' } }))
+  t.after(() => host.stop())
+
+  const stale = mkdtempSync(join(tmpdir(), 'locate-gitea-'))
+  mkdirSync(join(stale, 'coverage-base'), { recursive: true })
+  const staleFile = join(stale, 'coverage-base', 'coverage-summary.json')
+  writeFileSync(staleFile, summary(99))
+
+  // locate() makes its own cwd; run this case with that one so the stale file can
+  // be planted before the lookup removes it
+  const out = join(stale, 'github-output')
+  writeFileSync(out, '')
+  const run = await execFileAsync(
+    'node',
+    [
+      CLI,
+      '--coverage-locate',
+      '--repo-dir',
+      stale,
+      '--host',
+      'gitea',
+      '--api-url',
+      `${host.base}${GITEA}`,
+      '--repo',
+      'sasjs/app',
+      '--coverage-base-sha',
+      SHA.base,
+      '--output',
+      out
+    ],
+    {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        ...Object.fromEntries(CI_VARS.map((name) => [name, ''])),
+        GH_TOKEN: 'token-123',
+        GITEA_TOKEN: 'token-123'
+      }
+    }
+  )
+
+  assert.equal(run.stderr, '')
+  assert.deepEqual(parse(readFileSync(out, 'utf8')), { 'run-id': '', source: '', missing: 'skip' })
+  assert.equal(existsSync(staleFile), false, 'a summary from an earlier run must not survive')
+  assert.equal(host.seen.length, 1, 'the workflow file decides it, and nothing else is asked')
+})
+
+test('gitea: the nearest ancestor in the base commit history is chosen, and the search stops there', async (t) => {
+  const host = await stub((request) => {
+    if (request.url === `${GITEA}/repos/sasjs/app/contents/${GITEA_WORKFLOW}?ref=${SHA.base}`)
+      return { json: { path: GITEA_WORKFLOW } }
+    if (request.url.startsWith(`${GITEA}/repos/sasjs/app/commits?sha=${SHA.base}`))
+      return { json: [{ sha: SHA.base }, { sha: SHA.near }, { sha: SHA.far }] }
+    if (request.url.startsWith(`${GITEA_BASELINE}${SHA.base}.json`)) return { status: 404, json: {} }
+    if (request.url.startsWith(`${GITEA_BASELINE}${SHA.near}.json`)) return contents(summary(88))
+    if (request.url.startsWith(`${GITEA_BASELINE}${SHA.far}.json`)) return contents(summary(77))
+    return null
+  })
+  t.after(() => host.stop())
+
+  const result = await gitea(host)
+
+  assert.equal(result.code, 0, result.out)
+  assert.equal(result.keys['run-id'], '')
+  assert.equal(result.keys.missing, 'fail')
+  assert.match(result.keys.source, new RegExp(`published for ${SHA.near}, the nearest ancestor`))
+  assert.match(result.out, new RegExp(`::warning::.*${SHA.near}`))
+  assert.equal(
+    readFileSync(join(result.cwd, 'coverage-base', 'coverage-summary.json'), 'utf8'),
+    `${summary(88)}\n`
+  )
+  assert.ok(!host.seen.some((r) => r.url.includes(SHA.far)), 'the search stops at the first ancestor with a baseline')
+  const commits = host.seen.find((r) => r.url.includes('/commits?'))
+  assert.match(commits.url, /limit=26$/, 'one bounded page of history')
+})
+
+test('gitea: no baseline anywhere is a failure, and no summary is written', async (t) => {
+  const host = await stub((request) => {
+    if (request.url === `${GITEA}/repos/sasjs/app/contents/${GITEA_WORKFLOW}?ref=${SHA.base}`)
+      return { json: { path: GITEA_WORKFLOW } }
+    if (request.url.startsWith(`${GITEA}/repos/sasjs/app/commits?sha=${SHA.base}`))
+      return { json: [{ sha: SHA.base }, { sha: SHA.near }] }
+    return { status: 404, json: {} }
+  })
+  t.after(() => host.stop())
+
+  const result = await gitea(host)
+
+  assert.equal(result.code, 0, result.out)
+  assert.deepEqual(result.keys, { 'run-id': '', source: '', missing: 'fail' })
+  assert.equal(existsSync(join(result.cwd, 'coverage-base', 'coverage-summary.json')), false)
+})
+
+test('gitea: a malformed baseline file is a usage error, and nothing is written', async (t) => {
+  const host = await stub((request) => {
+    if (request.url === `${GITEA}/repos/sasjs/app/contents/${GITEA_WORKFLOW}?ref=${SHA.base}`)
+      return { json: { path: GITEA_WORKFLOW } }
+    if (request.url.startsWith(`${GITEA_BASELINE}${SHA.base}.json`)) return contents('not json')
+    return null
+  })
+  t.after(() => host.stop())
+
+  const result = await gitea(host)
+
+  assert.equal(result.code, 2)
+  assert.match(result.out, /is not a JSON report/)
+  assert.equal(existsSync(join(result.cwd, 'coverage-base', 'coverage-summary.json')), false)
+})
+
+test('gitea: a summary without a total entry is refused', async (t) => {
+  const host = await stub((request) => {
+    if (request.url === `${GITEA}/repos/sasjs/app/contents/${GITEA_WORKFLOW}?ref=${SHA.base}`)
+      return { json: { path: GITEA_WORKFLOW } }
+    if (request.url.startsWith(`${GITEA_BASELINE}${SHA.base}.json`)) return contents('{"files":{}}')
+    return null
+  })
+  t.after(() => host.stop())
+
+  const result = await gitea(host)
+
+  assert.equal(result.code, 2)
+  assert.match(result.out, /carries no `total` entry/)
+})
+
+test('gitea: GITEA_TOKEN wins, GITHUB_TOKEN is the fallback, and a custom --coverage-base is honoured', async (t) => {
+  const host = await stub((request) => {
+    if (request.url === `${GITEA}/repos/sasjs/app/contents/${GITEA_WORKFLOW}?ref=${SHA.base}`)
+      return { json: { path: GITEA_WORKFLOW } }
+    if (request.url.startsWith(`${GITEA_BASELINE}${SHA.base}.json`)) return contents(summary(90))
+    return null
+  })
+  t.after(() => host.stop())
+
+  const fallback = await gitea(host, { env: { GITEA_TOKEN: '', GITHUB_TOKEN: 'github-token-456' } })
+  assert.equal(fallback.code, 0, fallback.out)
+  assert.equal(host.seen.at(-1).auth, 'token github-token-456')
+
+  const custom = await gitea(host, { argv: ['--coverage-base', 'elsewhere/base.json'] })
+  assert.equal(custom.code, 0, custom.out)
+  assert.equal(existsSync(join(custom.cwd, 'elsewhere', 'base.json')), true)
+  assert.equal(existsSync(join(custom.cwd, 'coverage-base', 'coverage-summary.json')), false)
+})
+
+test('gitea: a baseline lookup that fails for another reason is the error it is', async (t) => {
+  const host = await stub((request) => {
+    if (request.url === `${GITEA}/repos/sasjs/app/contents/${GITEA_WORKFLOW}?ref=${SHA.base}`)
+      return { json: { path: GITEA_WORKFLOW } }
+    return { status: 500, json: { message: 'Server Error' } }
+  })
+  t.after(() => host.stop())
+
+  const result = await gitea(host)
+
+  assert.equal(result.code, 2)
+  assert.match(result.out, /answered 500/)
+  assert.equal(existsSync(join(result.cwd, 'coverage-base', 'coverage-summary.json')), false)
 })

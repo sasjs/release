@@ -309,13 +309,18 @@ const mutations = [
   },
   {
     name: 'a base commit that predates the workflow is walked anyway',
-    find: `    if (error.status === 404) gatePresent = false`,
-    replace: `    if (error.status === 404) gatePresent = true`
+    find: `    if (error.status === 404) return false`,
+    replace: `    if (error.status === 404) return true`
   },
   {
     name: 'the coverage baseline is looked for from the oldest ancestor',
-    find: `  for (const sha of ancestors.slice(0, COVERAGE_ANCESTOR_LIMIT)) {`,
-    replace: `  for (const sha of ancestors.slice(0, COVERAGE_ANCESTOR_LIMIT).reverse()) {`
+    find: `  for (const sha of candidates.slice(0, COVERAGE_ANCESTOR_LIMIT)) {`,
+    replace: `  for (const sha of candidates.slice(0, COVERAGE_ANCESTOR_LIMIT).reverse()) {`
+  },
+  {
+    name: 'a stale coverage summary is kept for the Gitea comparison',
+    find: `  if (existsSync(target)) rmSync(target)`,
+    replace: `  if (false) rmSync(target)`
   },
   {
     name: 'a value with a newline is written into the output file',

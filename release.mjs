@@ -77,7 +77,8 @@ const HELP = `sasjs-release - releases from conventional commits
                          jest's coverageThreshold cannot do
   --coverage-head <p>    the summary this run produced
                          (default coverage/coverage-summary.json)
-  --coverage-base <p>    the summary published for the base commit
+  --coverage-base <p>    the summary published for the base commit; on Gitea the
+                         locator writes the summary it found here
                          (default coverage-base/coverage-summary.json)
   --coverage-tolerance <n>
                          percentage points that may be lost unremarked (default 0.05)
@@ -86,8 +87,11 @@ const HELP = `sasjs-release - releases from conventional commits
   --coverage-markdown <p>
                          write the comparison as a pull request comment here
   --coverage-note <text> say where the baseline came from, in that comment
-  --coverage-locate      find the baseline run published for a base commit and
-                         report run-id, source and missing for a workflow to read
+  --coverage-locate      find the baseline published for a base commit and report
+                         run-id, source and missing for a workflow to read - a
+                         GitHub Actions run, or on Gitea the
+                         coverage-baselines/<sha>.json summary, written to
+                         --coverage-base
   --coverage-base-sha <sha>
                          the base commit to locate a baseline for (with
                          --coverage-locate)
@@ -2328,66 +2332,98 @@ function coverageRatchet() {
  * The answer is `run-id`, `source` and `missing` as key=value lines, written to a
  * caller's `--output` (GITHUB_OUTPUT) - and the caller passes them on through
  * `env:`, never interpolated into a `run:` body.
+ *
+ * The host decides what a baseline is and where the workflow file lives. On GitHub
+ * the answer is a workflow run (its artifact is downloaded by the caller, which is
+ * why `run-id` exists) and the file is `.github/workflows/coverage-baseline.yml`.
+ * On Gitea the answer is a summary file the repository publishes itself -
+ * `coverage-baselines/<sha>.json` on the `coverage-baselines` branch - because the
+ * artifact API lists only finalized v4 artifacts and the runner cannot upload them;
+ * the file is `.gitea/workflows/coverage-baseline.yml`, `run-id` is empty, and the
+ * summary the lookup found is written to `--coverage-base` so the ratchet reads it
+ * without a download step.
  */
 const COVERAGE_BASELINE_WORKFLOW = 'coverage-baseline.yml'
-const COVERAGE_BASELINE_FILE = `.github/workflows/${COVERAGE_BASELINE_WORKFLOW}`
+const COVERAGE_WORKFLOW_FILE = {
+  github: `.github/workflows/${COVERAGE_BASELINE_WORKFLOW}`,
+  gitea: `.gitea/workflows/${COVERAGE_BASELINE_WORKFLOW}`
+}
 const COVERAGE_ANCESTOR_LIMIT = 25
+
+// Gitea's Actions artifact API lists only finalized v4 artifacts, which its runner
+// cannot upload (`@actions/artifact` v2+ reports GHESNotSupportedError), so a Gitea
+// repository publishes each summary as a file as well: one file per commit,
+// coverage-baselines/<commit sha>.json on the coverage-baselines branch, read back
+// through the contents API. The locator consumes that convention and writes the
+// summary it found to `--coverage-base`, because there is no artifact to download.
+const GITEA_BASELINE_BRANCH = 'coverage-baselines'
+const GITEA_BASELINE_DIR = 'coverage-baselines'
 
 const commitSha = (value) => typeof value === 'string' && /^[0-9a-f]{40,64}$/i.test(value)
 
-async function coverageLocate() {
-  const context = detectContext()
-  const host = arg('host', context.host === 'none' ? 'github' : context.host)
-  if (host !== 'github') fail('--coverage-locate supports github only')
-
-  const api = arg('api-url', context.api || HOSTS.github.api).replace(/\/+$/, '')
-  let endpoint
+/**
+ * Whether the baseline workflow exists in a commit's tree.
+ *
+ * Asked before anything is listed: a base commit whose tree has no workflow file
+ * predates the gate, so there is nothing to compare against and no lookup to make.
+ */
+async function coverageGatePresent(send, url, headers) {
   try {
-    endpoint = new URL(api)
-  } catch {
-    fail(`--api-url ${api} is not a URL`)
+    await send(url, { headers })
+    return true
+  } catch (error) {
+    if (error.status === 404) return false
+    throw error
   }
-  const loopback = endpoint.hostname === '127.0.0.1' || endpoint.hostname === '[::1]'
-  if (endpoint.protocol !== 'https:' && !(endpoint.protocol === 'http:' && loopback))
-    fail('--coverage-locate: --api-url must be https, or http on loopback')
+}
 
-  const repo = arg('repo') || detectRepo()
-  if (
-    !/^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\/[A-Za-z0-9_.-]+$/.test(repo) ||
-    repo.endsWith('/.') ||
-    repo.endsWith('/..')
-  )
-    fail('--coverage-locate needs --repo owner/name')
+/**
+ * The nearest ancestor of `base` that has a baseline, walking the base commit's own
+ * history nearest first.
+ *
+ * The order comes from the commit graph, not from when a run was listed or a
+ * baseline file was refreshed: a `workflow_dispatch` refresh of an old commit used
+ * to outrank a nearer ancestor. One bounded page, so a history without a baseline
+ * costs a bounded number of requests rather than the whole retention window.
+ */
+async function nearestCoverageAncestor(send, listUrl, headers, base, baselineFor) {
+  const listing = await send(listUrl, { headers })
+  if (!Array.isArray(listing))
+    fail('--coverage-locate: the commit listing is not the shape the forge documents')
 
-  const base = arg('coverage-base-sha').toLowerCase()
-  if (!commitSha(base))
-    fail(`--coverage-base-sha must be a commit sha, not '${arg('coverage-base-sha')}'`)
+  const seen = new Set([base])
+  const candidates = []
+  for (const entry of listing) {
+    if (!commitSha(entry?.sha))
+      fail('--coverage-locate: the commit listing carries something that is not a commit sha')
+    const sha = entry.sha.toLowerCase()
+    if (seen.has(sha)) continue
+    seen.add(sha)
+    candidates.push(sha)
+  }
 
-  const tokenEnv = arg('token-env', HOSTS.github.token)
-  const token = tokenFor('github', tokenEnv)
-  if (!token) fail(`no token: set ${tokenEnv}`)
+  for (const sha of candidates.slice(0, COVERAGE_ANCESTOR_LIMIT)) {
+    const baseline = await baselineFor(sha)
+    if (baseline) return { sha, baseline }
+  }
+  return { sha: '', baseline: '' }
+}
 
-  const headers = authHeaders('github', token)
+/** GitHub: the baseline for a commit is its newest successful workflow run. */
+async function githubCoverageBaseline({ api, repo, base, headers }) {
   const repoApi = `${api}/repos/${repo}`
 
-  console.log('Coverage baseline')
-
-  // Asked before anything is listed: a base commit whose tree has no workflow file
-  // predates the gate, so there is nothing to compare against and no run to find.
-  let gatePresent = true
-  try {
-    await strictRequest(`${repoApi}/contents/${COVERAGE_BASELINE_FILE}?ref=${base}`, { headers })
-  } catch (error) {
-    if (error.status === 404) gatePresent = false
-    else throw error
-  }
-
-  if (!gatePresent) {
+  if (
+    !(await coverageGatePresent(
+      strictRequest,
+      `${repoApi}/contents/${COVERAGE_WORKFLOW_FILE.github}?ref=${base}`,
+      headers
+    ))
+  ) {
     console.log(
       `::warning::The base commit ${base} predates the ${COVERAGE_BASELINE_WORKFLOW} workflow, so this pull request has nothing to compare against.`
     )
-    output({ 'run-id': '', source: '', missing: 'skip' })
-    return
+    return { 'run-id': '', source: '', missing: 'skip' }
   }
 
   /** The newest successful baseline run for a commit, or '' when there is none. */
@@ -2417,53 +2453,175 @@ async function coverageLocate() {
   }
 
   const exact = await runFor(base)
-  if (exact) {
-    output({
+  if (exact)
+    return {
       'run-id': exact,
       source: `the baseline published for the base commit ${base}`,
       missing: 'fail'
-    })
-    return
-  }
+    }
 
-  // Walk the base commit's own history, nearest first: the commit graph cannot be
-  // reordered by when a run was listed, which is how a dispatch of an old commit
-  // came to outrank a nearer ancestor. One page, bounded - the retention window is
-  // not the search space.
-  const listing = await strictRequest(
+  const ancestor = await nearestCoverageAncestor(
+    strictRequest,
     `${repoApi}/commits?sha=${base}&per_page=${COVERAGE_ANCESTOR_LIMIT + 1}`,
-    { headers }
+    headers,
+    base,
+    runFor
   )
-  if (!Array.isArray(listing))
-    fail('--coverage-locate: the commit listing is not the shape GitHub documents')
-
-  const ancestors = []
-  for (const entry of listing) {
-    if (!commitSha(entry?.sha))
-      fail('--coverage-locate: the commit listing carries something that is not a commit sha')
-    const sha = entry.sha.toLowerCase()
-    if (sha !== base && !ancestors.includes(sha)) ancestors.push(sha)
-  }
-
-  for (const sha of ancestors.slice(0, COVERAGE_ANCESTOR_LIMIT)) {
-    const run = await runFor(sha)
-    if (!run) continue
-
+  if (ancestor.sha) {
     console.log(
-      `::warning::No baseline was published for the base commit ${base}. Comparing against ${sha}, the nearest ancestor of the base commit that has one.`
+      `::warning::No baseline was published for the base commit ${base}. Comparing against ${ancestor.sha}, the nearest ancestor of the base commit that has one.`
     )
-    output({
-      'run-id': run,
-      source: `the baseline published for ${sha}, the nearest ancestor of the base commit ${base} that has one`,
+    return {
+      'run-id': ancestor.baseline,
+      source: `the baseline published for ${ancestor.sha}, the nearest ancestor of the base commit ${base} that has one`,
       missing: 'fail'
-    })
-    return
+    }
   }
 
   console.log(
-    `::warning::No baseline was published for the base commit ${base} or any of the ${ancestors.length} ancestors before it, so the comparison cannot run.`
+    `::warning::No baseline was published for the base commit ${base} or any ancestor within ${COVERAGE_ANCESTOR_LIMIT} commits of it, so the comparison cannot run.`
   )
-  output({ 'run-id': '', source: '', missing: 'fail' })
+  return { 'run-id': '', source: '', missing: 'fail' }
+}
+
+/**
+ * Gitea: the baseline for a commit is `coverage-baselines/<sha>.json` on the
+ * `coverage-baselines` branch. The summary it names is written to `--coverage-base`
+ * during the lookup - there is no artifact for the caller to download - and any
+ * summary left there by an earlier run is removed first, so a run without a baseline
+ * has nothing stale to compare against.
+ */
+async function giteaCoverageBaseline({ api, repo, base, headers }) {
+  const repoApi = `${api}/repos/${repo}`
+  const cwd = arg('repo-dir', process.cwd())
+  const basePath = arg('coverage-base', join('coverage-base', 'coverage-summary.json'))
+  const target = isAbsolute(basePath) ? basePath : join(cwd, basePath)
+
+  if (existsSync(target)) rmSync(target)
+
+  if (
+    !(await coverageGatePresent(
+      request,
+      `${repoApi}/contents/${COVERAGE_WORKFLOW_FILE.gitea}?ref=${base}`,
+      headers
+    ))
+  ) {
+    console.log(
+      `::warning::The base commit ${base} predates the ${COVERAGE_BASELINE_WORKFLOW} workflow, so this pull request has nothing to compare against.`
+    )
+    return { 'run-id': '', source: '', missing: 'skip' }
+  }
+
+  /** The published summary for a commit, written to --coverage-base, or '' when absent. */
+  const baselineFor = async (sha) => {
+    let file
+    try {
+      file = await request(
+        `${repoApi}/contents/${GITEA_BASELINE_DIR}/${sha}.json?ref=${encodeURIComponent(GITEA_BASELINE_BRANCH)}`,
+        { headers }
+      )
+    } catch (error) {
+      if (error.status === 404) return ''
+      throw error
+    }
+
+    if (!file || typeof file.content !== 'string')
+      fail(`--coverage-locate: the baseline file for ${sha} carries no base64 content`)
+
+    const text = Buffer.from(file.content, 'base64').toString('utf8')
+    let summary
+    try {
+      summary = JSON.parse(text)
+    } catch (error) {
+      fail(`--coverage-locate: the baseline file for ${sha} is not a JSON report: ${error.message}`)
+    }
+    if (
+      !summary ||
+      typeof summary !== 'object' ||
+      !summary.total ||
+      typeof summary.total !== 'object'
+    )
+      fail(
+        `--coverage-locate: the baseline file for ${sha} carries no \`total\` entry - is it jest's json-summary report?`
+      )
+
+    writeNamed('coverage-base', target, text.endsWith('\n') ? text : `${text}\n`)
+    return sha
+  }
+
+  if (await baselineFor(base))
+    return {
+      'run-id': '',
+      source: `the baseline published for the base commit ${base}`,
+      missing: 'fail'
+    }
+
+  const ancestor = await nearestCoverageAncestor(
+    request,
+    `${repoApi}/commits?sha=${base}&limit=${COVERAGE_ANCESTOR_LIMIT + 1}`,
+    headers,
+    base,
+    baselineFor
+  )
+  if (ancestor.sha) {
+    console.log(
+      `::warning::No baseline was published for the base commit ${base}. Comparing against ${ancestor.sha}, the nearest ancestor of the base commit that has one.`
+    )
+    return {
+      'run-id': '',
+      source: `the baseline published for ${ancestor.sha}, the nearest ancestor of the base commit ${base} that has one`,
+      missing: 'fail'
+    }
+  }
+
+  console.log(
+    `::warning::No baseline was published for the base commit ${base} or any ancestor within ${COVERAGE_ANCESTOR_LIMIT} commits of it, so the comparison cannot run.`
+  )
+  return { 'run-id': '', source: '', missing: 'fail' }
+}
+
+async function coverageLocate() {
+  const context = detectContext()
+  const host = arg('host', context.host === 'none' ? 'github' : context.host)
+  if (!(host in COVERAGE_WORKFLOW_FILE)) fail('--coverage-locate supports github and gitea only')
+
+  const api = arg('api-url', context.api || HOSTS[host].api).replace(/\/+$/, '')
+  if (!api) fail('--coverage-locate: no API base - pass --api-url (on Gitea: https://host/api/v1)')
+  let endpoint
+  try {
+    endpoint = new URL(api)
+  } catch {
+    fail(`--api-url ${api} is not a URL`)
+  }
+  const loopback = endpoint.hostname === '127.0.0.1' || endpoint.hostname === '[::1]'
+  if (endpoint.protocol !== 'https:' && !(endpoint.protocol === 'http:' && loopback))
+    fail('--coverage-locate: --api-url must be https, or http on loopback')
+
+  const repo = arg('repo') || detectRepo()
+  if (
+    !/^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\/[A-Za-z0-9_.-]+$/.test(repo) ||
+    repo.endsWith('/.') ||
+    repo.endsWith('/..')
+  )
+    fail('--coverage-locate needs --repo owner/name')
+
+  const base = arg('coverage-base-sha').toLowerCase()
+  if (!commitSha(base))
+    fail(`--coverage-base-sha must be a commit sha, not '${arg('coverage-base-sha')}'`)
+
+  const tokenEnv = arg('token-env', HOSTS[host].token)
+  const token = tokenFor(host, tokenEnv) || (host === 'gitea' ? process.env.GITHUB_TOKEN || '' : '')
+  if (!token) fail(`no token: set ${tokenEnv}`)
+
+  const headers = authHeaders(host, token)
+
+  console.log('Coverage baseline')
+
+  output(
+    host === 'gitea'
+      ? await giteaCoverageBaseline({ api, repo, base, headers })
+      : await githubCoverageBaseline({ api, repo, base, headers })
+  )
 }
 
 /**
@@ -2555,10 +2713,14 @@ async function main() {
   if (!flag('audit') && auditOnly.some(flag)) fail(`--${auditOnly.find(flag)} needs --audit`)
 
   // The same for the ratchet's own options: `--coverage-head x` alone would cut a
-  // release over the tree it was meant to measure.
-  const coverageOnly = ['coverage-head', 'coverage-base', 'coverage-tolerance', 'coverage-markdown', 'coverage-missing-baseline', 'coverage-note']
+  // release over the tree it was meant to measure. `--coverage-base` is the one path
+  // both halves of the gate name - the ratchet reads the summary there and the
+  // Gitea locator writes the one it found there - so either mode may take it.
+  const coverageOnly = ['coverage-head', 'coverage-tolerance', 'coverage-markdown', 'coverage-missing-baseline', 'coverage-note']
   if (!flag('coverage-ratchet') && coverageOnly.some(flag))
     fail(`--${coverageOnly.find(flag)} needs --coverage-ratchet`)
+  if (!flag('coverage-ratchet') && !flag('coverage-locate') && flag('coverage-base'))
+    fail('--coverage-base needs --coverage-ratchet or --coverage-locate')
 
   // The locator's own option, and the base commit it cannot look up without: a
   // lookup against whatever sha happened to be around would report a baseline for a
@@ -2837,11 +2999,11 @@ async function main() {
 /**
  * Write a file the caller named, without assuming its directory exists.
  *
- * Four options take a path - `--audit-report`, `--notes-file`, `--coverage-markdown`
- * and `--output` - and every one of them is written into a caller's workspace, at a
- * path a workflow computed. A directory that is not there is a configuration
- * detail rather than a verdict: create it, and refuse by naming the option (exit 2)
- * instead of leaving a raw ENOENT at an exit code the gates use for their findings.
+ * Every option that names a path writes into a caller's workspace, at a path a
+ * workflow computed. A directory that is not there is a configuration detail rather
+ * than a verdict: create it, and refuse by naming the option (exit 2) instead of
+ * leaving a raw ENOENT at an exit code the gates use for their findings. The set of
+ * options that name a path changes with every mode, so it is not enumerated here.
  */
 function writeNamed(option, path, body, { append = false } = {}) {
   try {
