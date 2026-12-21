@@ -163,6 +163,41 @@ test('a missing baseline can be skipped, for a base commit that predates the wor
   assert.match(comment(cwd), /No comparison was made/)
 })
 
+test('a caller-supplied note replaces the fail branch explanation, whose default asserts a completed lookup', async () => {
+  const cwd = repo({ base: null })
+  const { code } = await run(
+    cwd,
+    '--coverage-ratchet',
+    '--coverage-missing-note',
+    'The baseline lookup did not complete - see the run log.',
+    '--coverage-markdown',
+    'coverage-comment.md'
+  )
+
+  assert.equal(code, 1)
+  assert.match(comment(cwd), /No baseline was available, so the comparison did not run/)
+  assert.match(comment(cwd), /The baseline lookup did not complete - see the run log\./)
+  assert.doesNotMatch(comment(cwd), /found none for its base commit/)
+})
+
+test('the missing note is the fail branch only: the skip branch keeps its own explanation', async () => {
+  const cwd = repo({ base: null })
+  const { code } = await run(
+    cwd,
+    '--coverage-ratchet',
+    '--coverage-missing-baseline',
+    'skip',
+    '--coverage-missing-note',
+    'a custom sentence',
+    '--coverage-markdown',
+    'coverage-comment.md'
+  )
+
+  assert.equal(code, 0)
+  assert.doesNotMatch(comment(cwd), /a custom sentence/)
+  assert.match(comment(cwd), /No comparison was made/)
+})
+
 test('a baseline that is not valid JSON is a usage error, not a finding', async () => {
   const cwd = repo({ base: 'not json at all' })
   const { code, out } = await run(cwd, '--coverage-ratchet')
