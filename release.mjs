@@ -84,6 +84,9 @@ const HELP = `sasjs-release - releases from conventional commits
                          percentage points that may be lost unremarked (default 0.05)
   --coverage-missing-baseline <f>
                          fail|skip when the base summary is absent (default fail)
+  --coverage-missing-note <text>
+                         the fail branch's explanation of the missing baseline,
+                         for a caller whose reason is not "none was published"
   --coverage-markdown <p>
                          write the comparison as a pull request comment here
   --coverage-note <text> say where the baseline came from, in that comment
@@ -131,8 +134,8 @@ const known = new Set([
   'audit-level', 'audit-omit', 'audit-prod-input', 'audit-report', 'audit-require-severity', 'audit-require-source', 'audit-require-packages', 'assert-no-dependencies',
   'branch', 'config', 'draft', 'dry-run', 'help', 'host',
   'coverage-ratchet', 'coverage-head', 'coverage-base', 'coverage-tolerance',
-  'coverage-markdown', 'coverage-missing-baseline', 'coverage-note',
-  'coverage-locate', 'coverage-base-sha',
+  'coverage-markdown', 'coverage-missing-baseline', 'coverage-missing-note',
+  'coverage-note', 'coverage-locate', 'coverage-base-sha',
   'discover-publish', 'level', 'notes-file', 'output', 'paths', 'prepare-publish', 'prerelease',
   'keep-draft', 'no-assets', 'push-tag', 'show-context', 'registry', 'release', 'repo', 'repo-dir', 'republish', 'sha',
   'no-registry-lookup',
@@ -2199,6 +2202,7 @@ function coverageRatchet() {
   const baseFile = locate(arg('coverage-base', join('coverage-base', 'coverage-summary.json')))
   const tolerance = Number(arg('coverage-tolerance', DEFAULT_COVERAGE_TOLERANCE))
   const missing = arg('coverage-missing-baseline', 'fail')
+  const missingNote = arg('coverage-missing-note')
   const commentPath = arg('coverage-markdown')
   const note = arg(
     'coverage-note',
@@ -2261,12 +2265,19 @@ function coverageRatchet() {
       `\nNo baseline at ${baseFile}, so there is nothing to compare against.\n${detail}\n` +
         'Falling back to the committed threshold here would leave the gate looser than it looks.'
     )
+    // The default sentence asserts a completed lookup found nothing published.
+    // A caller that never completed one - a refused token, an API error - knows
+    // that is not what happened, and says so itself through
+    // --coverage-missing-note rather than letting the comment send the author
+    // to the publisher for a problem in the locator.
     writeComment(
       [
         '<!-- coverage-ratchet -->',
         '## Coverage ratchet',
         '',
-        '**No baseline was available, so the comparison did not run.** The `coverage-baseline` workflow publishes one on every push to the default branch; this pull request found none for its base commit.'
+        '**No baseline was available, so the comparison did not run.** ' +
+          (missingNote ||
+            'The `coverage-baseline` workflow publishes one on every push to the default branch; this pull request found none for its base commit.')
       ].join('\n')
     )
     output({ coverage: 'missing', regressions: 0, tolerance })
